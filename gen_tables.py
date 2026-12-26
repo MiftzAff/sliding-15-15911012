@@ -158,8 +158,7 @@ def main():
     text = base64.b64encode(blob).decode("ascii")
     print("joint lzma", len(blob), "base64", len(text))
     with open(out_path, "w") as fh:
-        for i in range(0, len(text), 120):
-            fh.write(text[i:i + 120] + "\n")
+        fh.write(text + "\n")
     print("wrote", out_path, os.path.getsize(out_path), "bytes")
 
 
