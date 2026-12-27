@@ -1,283 +1,204 @@
 #!/usr/bin/env python3
-"""Exact solver for the sliding 15-puzzle: minimum number of tile slides.
+"""Exact fastest solver for the 4x4 sliding 15-puzzle.
 
-Version 3: A* search guided by additive (disjoint) pattern databases
-over four tile partitions.
+Method: A* search with an admissible heuristic that is the maximum of
+three additive (disjoint) pattern-database sums.  Each partition splits
+the 15 tiles into three groups of five; for a group, a precomputed table
+gives, for every placement of its five tiles plus the blank, the fewest
+moves of those five tiles needed to bring them home (moves of other
+tiles cost 0 in that group's count, so the three group counts of a
+partition add up to a lower bound on the solution length).  The nine
+groups of the three partitions are board-symmetry images of just three
+stored groups, so only three tables ship in tables.txt.
 
-The 15 tiles are split into disjoint 5-tile groups.  For each group a
-precomputed table (tables.txt, built offline by gen_tables.py) gives,
-for every placement of the group's tiles and the blank, the fewest
-slides of that group's tiles that bring them home (slides of other
-tiles cost 0).  Every real move slides a tile from exactly one group
-of a partition, so the group values of a partition add up to a lower
-bound on the true distance; the heuristic is the maximum over four
-partitions.  It never overestimates, and A* only stops when the goal
-is popped, so every answer is proven optimal.
+A stored table holds, per abstract state, half of the excess of the
+group count over the group's Manhattan distance (the excess is always
+even), indexed by Hilbert codes of the blank and tile cells, packed
+two values to a byte, deflated with lzma and written as base64 text.
+The heuristic of a board is
+therefore  MD + 2 * max(partition sums of table values),  which never
+overshoots the true optimum, so the first time A* reaches the goal the
+number of moves is proven minimal.
 
-Only three group shapes are stored -- A = (1,2,3,5,6),
-B = (4,7,8,11,12), C = (11,12,13,14,15).  Every group used is a
-board-symmetry (D4) image of A, B or C, looked up in the same table
-through the inverse symmetry.  The four partitions (tile sets) are:
-
-  {1,2,3,5,6}   {4,7,8,11,12}   {9,10,13,14,15}
-  {1,2,5,6,9}   {10,11,13,14,15} {3,4,7,8,12}
-  {2,3,4,7,8}   {1,5,6,9,10}    {11,12,13,14,15}
-  {5,9,10,13,14} {1,2,3,6,7}    {4,8,11,12,15}
-
-Table entries are half the excess over the group's Manhattan
-distance (the excess is always even), capped at 3 -- capping only
-lowers the heuristic, so it stays admissible -- indexed by base-16
-digits (blank first, then the five tile positions, cells in
-Hilbert-curve order), four entries per byte, the three tables
-lzma-compressed together and base64-encoded as text.  The heuristic
-is Manhattan distance + 2 * max(partition excess sums).  Indices and
-Manhattan distance are updated incrementally per move with
-precomputed delta tables.
-
-I/O: grader reads /input/<id>.in and writes /output/<id>.out.
-argv[1]/argv[2] override the paths for local testing; otherwise
-stdin/stdout.  Input is boards back to back, each 4 lines of 4
-integers (0 = blank); output is one minimum-move count per board.
+Reads /input/<id>.in and writes /output/<id>.out when run by the
+grader; with two arguments it reads/writes those paths instead, and
+with no arguments and no /input it uses stdin/stdout.
 """
-import base64
 import heapq
 import lzma
 import os
 import sys
+from base64 import b64decode
 
-# Neighbour cells of each cell (row-major 0..15).
-NEIGH = []
-for _c in range(16):
-    _r, _col = divmod(_c, 4)
-    _ns = []
+# Hilbert code of each cell (row-major cells 0..15).
+HC = (0, 1, 14, 15, 3, 2, 13, 12, 4, 7, 8, 11, 5, 6, 9, 10)
+
+# Nine group evaluations, three per partition.  Each entry is
+# (stored table index, tiles in stored-group order, inverse symmetry
+# mapping a board cell to the stored group's frame).
+EVALS = (
+    (0, (1, 2, 3, 5, 6), (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)),
+    (1, (4, 7, 8, 11, 12), (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)),
+    (0, (13, 14, 15, 9, 10), (12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3)),
+    (0, (1, 5, 9, 2, 6), (0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)),
+    (0, (4, 8, 12, 3, 7), (12, 8, 4, 0, 13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3)),
+    (1, (13, 10, 14, 11, 15), (0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)),
+    (1, (1, 6, 5, 10, 9), (3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)),
+    (0, (4, 3, 2, 8, 7), (3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)),
+    (2, (11, 12, 13, 14, 15), (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)),
+)
+
+ADJ = []
+for _p in range(16):
+    _r, _c = _p // 4, _p % 4
+    _a = []
     if _r > 0:
-        _ns.append(_c - 4)
+        _a.append(_p - 4)
     if _r < 3:
-        _ns.append(_c + 4)
-    if _col > 0:
-        _ns.append(_c - 1)
-    if _col < 3:
-        _ns.append(_c + 1)
-    NEIGH.append(tuple(_ns))
+        _a.append(_p + 4)
+    if _c > 0:
+        _a.append(_p - 1)
+    if _c < 3:
+        _a.append(_p + 1)
+    ADJ.append(tuple(_a))
+ADJ = tuple(ADJ)
 
-# MD[tile][cell]: Manhattan distance of tile (1..15) at cell from home.
-MD = [[0] * 16 for _ in range(16)]
-for _t in range(1, 16):
-    _hr, _hc = divmod(_t - 1, 4)
-    for _c in range(16):
-        _r, _col = divmod(_c, 4)
-        MD[_t][_c] = abs(_r - _hr) + abs(_col - _hc)
-
-GOAL = 0
-for _c in range(15):
-    GOAL |= (_c + 1) << (4 * _c)
-
-# Hilbert-curve order of cells; must match gen_tables.py.
-PERM = [0, 1, 14, 15, 3, 2, 13, 12, 4, 7, 8, 11, 5, 6, 9, 10]
-
-SHAPES = [(1, 2, 3, 5, 6), (4, 7, 8, 11, 12), (11, 12, 13, 14, 15)]
+GOAL = sum(t << (4 * (t - 1)) for t in range(1, 16))
+TABLE_SIZE = 16 ** 6 // 2  # two 4-bit values per byte
 
 
-def _sym(swap, flip_r, flip_c):
-    """Board symmetry as a cell map: optionally transpose, then
-    optionally flip rows / columns."""
-    out = []
-    for cell in range(16):
-        r, c = divmod(cell, 4)
-        if swap:
-            r, c = c, r
-        if flip_r:
-            r = 3 - r
-        if flip_c:
-            c = 3 - c
-        out.append(r * 4 + c)
-    return out
-
-
-# (shape index, symmetry mapping shape-frame cells to board cells),
-# partition by partition, three groups each.  Stored-table pattern:
-# A B A / A B A / A B C / A B C.
-_GROUPS = [
-    (0, _sym(False, False, False)), (1, _sym(False, False, False)),
-    (0, _sym(False, True, False)),
-    (0, _sym(True, False, False)), (1, _sym(True, False, False)),
-    (0, _sym(True, False, True)),
-    (0, _sym(False, False, True)), (1, _sym(False, False, True)),
-    (2, _sym(False, False, False)),
-    (0, _sym(True, True, False)), (1, _sym(True, True, False)),
-    (2, _sym(True, False, False)),
-]
-
-# Per group: digit[cell] = index digit for a tile/blank at that cell,
-# and {tile: stride} for the group's tiles.
-_GROUP_DIGIT = []
-_GROUP_STRIDE = []
-for _shape_idx, _sig in _GROUPS:
-    _inv = [0] * 16
-    for _cell in range(16):
-        _inv[_sig[_cell]] = _cell
-    _GROUP_DIGIT.append([PERM[_inv[c]] for c in range(16)])
-    _GROUP_STRIDE.append({(_sig[t - 1] + 1): 16 ** (1 + i)
-                          for i, t in enumerate(SHAPES[_shape_idx])})
-
-# DELTA[tile][blank*16 + from_cell]: when `tile` slides from from_cell
-# into the blank at blank, the twelve table indices change by the
-# first twelve entries and the Manhattan distance by the thirteenth.
-DELTA = [[None] * 256 for _ in range(16)]
-for _t in range(1, 16):
-    for _b in range(16):
-        for _q in NEIGH[_b]:
-            _ds = [(_GROUP_DIGIT[k][_q] - _GROUP_DIGIT[k][_b])
-                   * (1 - _GROUP_STRIDE[k].get(_t, 0)) for k in range(12)]
-            _ds.append(MD[_t][_b] - MD[_t][_q])
-            DELTA[_t][_b * 16 + _q] = tuple(_ds)
-
-_TABLES = None
-# 2-bit unpacking translations: entry j of each packed byte.
-_UNPACK = [bytes((i >> (2 * j)) & 3 for i in range(256)) for j in range(4)]
-_PACKED_SIZE = (16 ** 6) // 4
-
-
-def load_tables():
-    """Unpack tables.txt once: three byte tables of 16**6 entries."""
-    global _TABLES
-    if _TABLES is not None:
-        return _TABLES
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "tables.txt")
+def _load_tables():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tables.txt")
     with open(path, "rb") as fh:
         text = b"".join(fh.read().split())
-    packed = lzma.decompress(base64.b64decode(text))
-    tables = []
-    for i in range(3):
-        chunk = packed[i * _PACKED_SIZE:(i + 1) * _PACKED_SIZE]
-        table = bytearray(_PACKED_SIZE * 4)
-        table[0::4] = chunk.translate(_UNPACK[0])
-        table[1::4] = chunk.translate(_UNPACK[1])
-        table[2::4] = chunk.translate(_UNPACK[2])
-        table[3::4] = chunk.translate(_UNPACK[3])
-        tables.append(table)
-    _TABLES = tables
-    return tables
+    raw = lzma.decompress(b64decode(text))
+    return [raw[i * TABLE_SIZE:(i + 1) * TABLE_SIZE] for i in range(3)]
 
 
-def solve(board_cells):
-    """A* exact search; returns the proven minimum number of moves."""
-    t_a, t_b, t_c = load_tables()
-    board = 0
+TABLES = _load_tables()
+ET = [TABLES[ti] for ti, _, _ in EVALS]          # table per evaluation
+BC = []                                          # packed blank offset per eval/cell
+SH = []                                          # nibble shift per eval/cell
+TILE_EVALS = [[] for _ in range(16)]             # tile -> [(eval, delta table)]
+for _ei, (_ti, _corr, _inv) in enumerate(EVALS):
+    _code = [HC[_inv[cell]] for cell in range(16)]
+    BC.append([c >> 1 for c in _code])
+    SH.append([(c & 1) << 2 for c in _code])
+    for _i, _t in enumerate(_corr):
+        _shift = 4 * (_i + 1) - 1  # packed index: half the unpacked index
+        _dt = [0] * 256
+        for _np in range(16):
+            _base = _np * 16
+            _from = _code[_np]
+            for _blank in range(16):
+                _dt[_base + _blank] = (_code[_blank] - _from) << _shift
+        TILE_EVALS[_t].append((_ei, _dt))
+TILE_EVALS = [tuple(x) for x in TILE_EVALS]
+
+# Manhattan-distance change when tile t slides from cell np into blank.
+SIGN = []
+for _t in range(16):
+    _md = [0] * 16
+    if _t:
+        for _p in range(16):
+            _md[_p] = abs(_p // 4 - (_t - 1) // 4) + abs(_p % 4 - (_t - 1) % 4)
+    SIGN.append(tuple(_md[blank] - _md[np] for np in range(16) for blank in range(16)))
+MD_TILE = []
+for _t in range(16):
+    MD_TILE.append(tuple(
+        abs(p // 4 - (_t - 1) // 4) + abs(p % 4 - (_t - 1) % 4) if _t else 0
+        for p in range(16)))
+
+
+def solve(board):
+    """Fewest slides solving one board (list of 16 ints, 0 = blank)."""
     pos = [0] * 16
+    state = 0
     md = 0
-    for cell, t in enumerate(board_cells):
-        board |= t << (4 * cell)
-        pos[t] = cell
-        if t:
-            md += MD[t][cell]
-    if board == GOAL:
-        return 0
+    for p, t in enumerate(board):
+        pos[t] = p
+        state |= t << (4 * p)
+        md += MD_TILE[t][p]
+    bases = [0] * 9
+    for ei, (_ti, corr, inv) in enumerate(EVALS):
+        v = 0
+        for i, t in enumerate(corr):
+            v |= HC[inv[pos[t]]] << (4 * (i + 1) - 1)
+        bases[ei] = v
+    T0, T1, T2, T3, T4, T5, T6, T7, T8 = ET
+    B0, B1, B2, B3, B4, B5, B6, B7, B8 = BC
+    H0, H1, H2, H3, H4, H5, H6, H7, H8 = SH
     blank = pos[0]
-    idx = []
-    for digit, strides in zip(_GROUP_DIGIT, _GROUP_STRIDE):
-        value = digit[blank]
-        for tile, stride in strides.items():
-            value += stride * digit[pos[tile]]
-        idx.append(value)
-    i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11 = idx
-    excess = t_a[i0] + t_b[i1] + t_a[i2]
-    e2 = t_a[i3] + t_b[i4] + t_a[i5]
-    if e2 > excess:
-        excess = e2
-    e2 = t_a[i6] + t_b[i7] + t_c[i8]
-    if e2 > excess:
-        excess = e2
-    e2 = t_a[i9] + t_b[i10] + t_c[i11]
-    if e2 > excess:
-        excess = e2
-    # Heap key packs (f, -g): deeper nodes first among equal f.
-    # Entry: (key, board, blank, prev_blank, md, i0..i11).
-    heap = [(((md + 2 * excess) << 8) + 255, board, blank, -1, md,
-             i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11)]
-    best_g = {board: 0}
+    s0 = ((T0[bases[0] + B0[blank]] >> H0[blank]) & 15) + ((T1[bases[1] + B1[blank]] >> H1[blank]) & 15) + ((T2[bases[2] + B2[blank]] >> H2[blank]) & 15)
+    s1 = ((T3[bases[3] + B3[blank]] >> H3[blank]) & 15) + ((T4[bases[4] + B4[blank]] >> H4[blank]) & 15) + ((T5[bases[5] + B5[blank]] >> H5[blank]) & 15)
+    s2 = ((T6[bases[6] + B6[blank]] >> H6[blank]) & 15) + ((T7[bases[7] + B7[blank]] >> H7[blank]) & 15) + ((T8[bases[8] + B8[blank]] >> H8[blank]) & 15)
+    h = md + 2 * max(s0, s1, s2)
+    heap = [(h, 0, state, blank, md, bases)]
+    best = {state: 0}
+    best_get = best.get
+    ADJ_local = ADJ
+    TILE_EVALS_local = TILE_EVALS
+    SIGN_local = SIGN
     push = heapq.heappush
     pop = heapq.heappop
     while heap:
-        key, cur, b, prev, cur_md, i0, i1, i2, i3, i4, i5, \
-            i6, i7, i8, i9, i10, i11 = pop(heap)
-        g = 255 - (key & 255)
-        if g != best_g.get(cur):
+        _f, neg_g, state, blank, md, bases = pop(heap)
+        g = -neg_g
+        if best_get(state, 999) < g:
             continue
-        if cur == GOAL:
+        if state == GOAL:
             return g
         ng = g + 1
-        for q in NEIGH[b]:
-            if q == prev:
+        bshift = blank * 4
+        for np in ADJ_local[blank]:
+            nshift = np * 4
+            t = (state >> nshift) & 15
+            ns = state + (t << bshift) - (t << nshift)
+            if best_get(ns, 999) <= ng:
                 continue
-            tile = (cur >> (4 * q)) & 15
-            child = cur ^ (tile << (4 * q)) ^ (tile << (4 * b))
-            if ng >= best_g.get(child, 99):
-                continue
-            best_g[child] = ng
-            d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, dm = \
-                DELTA[tile][b * 16 + q]
-            j0 = i0 + d0
-            j1 = i1 + d1
-            j2 = i2 + d2
-            j3 = i3 + d3
-            j4 = i4 + d4
-            j5 = i5 + d5
-            j6 = i6 + d6
-            j7 = i7 + d7
-            j8 = i8 + d8
-            j9 = i9 + d9
-            j10 = i10 + d10
-            j11 = i11 + d11
-            nmd = cur_md + dm
-            excess = t_a[j0] + t_b[j1] + t_a[j2]
-            e2 = t_a[j3] + t_b[j4] + t_a[j5]
-            if e2 > excess:
-                excess = e2
-            e2 = t_a[j6] + t_b[j7] + t_c[j8]
-            if e2 > excess:
-                excess = e2
-            e2 = t_a[j9] + t_b[j10] + t_c[j11]
-            if e2 > excess:
-                excess = e2
-            push(heap, (((ng + nmd + 2 * excess) << 8) + (255 - ng),
-                        child, q, b, nmd,
-                        j0, j1, j2, j3, j4, j5, j6, j7, j8, j9, j10, j11))
+            nb = bases.copy()
+            key = (np << 4) | blank
+            for ei, dt in TILE_EVALS_local[t]:
+                nb[ei] += dt[key]
+            s0 = ((T0[nb[0] + B0[np]] >> H0[np]) & 15) + ((T1[nb[1] + B1[np]] >> H1[np]) & 15) + ((T2[nb[2] + B2[np]] >> H2[np]) & 15)
+            s1 = ((T3[nb[3] + B3[np]] >> H3[np]) & 15) + ((T4[nb[4] + B4[np]] >> H4[np]) & 15) + ((T5[nb[5] + B5[np]] >> H5[np]) & 15)
+            s2 = ((T6[nb[6] + B6[np]] >> H6[np]) & 15) + ((T7[nb[7] + B7[np]] >> H7[np]) & 15) + ((T8[nb[8] + B8[np]] >> H8[np]) & 15)
+            nmd = md + SIGN_local[t][key]
+            nh = nmd + 2 * max(s0, s1, s2)
+            best[ns] = ng
+            push(heap, (ng + nh, -ng, ns, np, nmd, nb))
     raise ValueError("unsolvable board")
 
 
-def parse(text):
-    nums = [int(x) for x in text.split()]
-    return [nums[i:i + 16] for i in range(0, len(nums) - 15, 16)]
-
-
-def run(text):
-    return "\n".join(str(solve(b)) for b in parse(text)) + "\n"
-
-
 def main(argv):
-    if len(argv) > 2:
-        with open(argv[1]) as fh:
-            out = run(fh.read())
-        with open(argv[2], "w") as fh:
-            fh.write(out)
-    elif len(argv) > 1:
-        with open(argv[1]) as fh:
-            sys.stdout.write(run(fh.read()))
-    elif os.path.isdir("/input") and any(
-            name.endswith(".in") for name in os.listdir("/input")):
-        for name in sorted(os.listdir("/input")):
-            if name.endswith(".in"):
-                with open(os.path.join("/input", name)) as fh:
-                    out = run(fh.read())
-                os.makedirs("/output", exist_ok=True)
-                with open(os.path.join("/output", name[:-3] + ".out"),
-                          "w") as fh:
-                    fh.write(out)
+    if len(argv) >= 3:
+        with open(argv[1], "rb") as fh:
+            data = fh.read()
+        out_path = argv[2]
+    elif os.path.isdir("/input"):
+        names = [n for n in os.listdir("/input") if n.endswith(".in")]
+        if not names:
+            return 0
+        name = sorted(names)[0]
+        with open(os.path.join("/input", name), "rb") as fh:
+            data = fh.read()
+        os.makedirs("/output", exist_ok=True)
+        out_path = os.path.join("/output", name[:-3] + ".out")
     else:
-        sys.stdout.write(run(sys.stdin.read()))
+        data = sys.stdin.buffer.read()
+        out_path = None
+    nums = list(map(int, data.split()))
+    answers = [str(solve(nums[i:i + 16])) for i in range(0, len(nums) - 15, 16)]
+    text = "\n".join(answers)
+    if text:
+        text += "\n"
+    if out_path is None:
+        sys.stdout.write(text)
+    else:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    sys.exit(main(sys.argv))
